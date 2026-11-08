@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import re
-import sqlite3
 from pathlib import Path
 
 import httpx
@@ -13,9 +12,18 @@ from rich.table import Table
 from ..config.models import AppSettings, BankMapping, TransferRule
 from ..csv_reader.models import RawTransaction
 from ..csv_reader.normalizer import parse_csv
+from ..descriptions import finalize_description
 from ..fingerprint import store as fp_store
 from ..firefly.client import FireflyClient
-from ..firefly.service import fetch_asset_accounts, fetch_budgets, fetch_categories, fetch_expense_accounts, fetch_tags, push_transaction
+from ..firefly.service import (
+    fetch_asset_account_names,
+    fetch_asset_accounts,
+    fetch_budgets,
+    fetch_categories,
+    fetch_expense_accounts,
+    fetch_tags,
+    push_transaction,
+)
 from ..ollama.categorizer import Categorizer
 
 console = Console()
@@ -104,6 +112,7 @@ def run_import(
             tags = fetch_tags(firefly)
             expense_accounts = fetch_expense_accounts(firefly)
             iban_to_account = fetch_asset_accounts(firefly)
+            asset_account_names = fetch_asset_account_names(firefly)
         except httpx.HTTPError as e:
             log.error("Failed to fetch data from FireflyIII: %s", e)
             raise SystemExit(f"Failed to fetch data from FireflyIII: {e}")
@@ -118,7 +127,14 @@ def run_import(
 
     # 3. Build Ollama categorizer (loaded once with the full category/budget/tag/account lists)
     console.print(f"[bold]Initializing Ollama[/] (model: {settings.ollama.model})...")
-    categorizer = Categorizer(settings.ollama, categories, budgets, tags, expense_accounts)
+    categorizer = Categorizer(
+        settings.ollama,
+        categories,
+        budgets,
+        tags,
+        expense_accounts,
+        description_max_length=settings.import_.description_max_length,
+    )
 
     # 4. Process each CSV file
     for csv_file in csv_files:
@@ -166,24 +182,36 @@ def run_import(
                     # Transfer detection (bypasses LLM — transfers have no category/budget)
                     destination_account_id = _find_transfer_destination(txn, iban_to_account, _transfer_rules)
                     if destination_account_id is not None:
-                        label = f"[magenta]transfer → account {destination_account_id}[/]"
+                        destination_name = asset_account_names.get(
+                            destination_account_id, f"account {destination_account_id}"
+                        )
+                        transfer_description = f"Transfer to {destination_name}"
+                        label = f"[magenta]{transfer_description}[/]"
                         if effective_dry_run:
                             console.print(
                                 f"  [cyan]DRY[/] {txn.date} | {txn.amount:>10} | "
                                 f"{txn.description[:40]} → {label}"
                             )
-                            log.info("DRY transfer | %s | %s | %s | -> account %s", txn.date, txn.amount, txn.description, destination_account_id)
+                            log.info("DRY transfer | %s | %s | %s | -> %s", txn.date, txn.amount, txn.description, transfer_description)
                             stats.dry_run += 1
                             progress.advance(task)
                             continue
                         try:
-                            push_transaction(firefly, txn, None, None, destination_account_id)
+                            push_transaction(
+                                firefly,
+                                txn,
+                                None,
+                                None,
+                                destination_account_id,
+                                description_override=transfer_description,
+                                keep_original_in_notes=settings.import_.keep_original_in_notes,
+                            )
                             fp_store.record(db_conn, txn.fingerprint, txn.source_account_id, txn.description)
                             console.print(
                                 f"  [green]OK[/]  {txn.date} | {txn.amount:>10} | "
                                 f"{txn.description[:40]} → {label}"
                             )
-                            log.info("OK transfer | %s | %s | %s | -> account %s", txn.date, txn.amount, txn.description, destination_account_id)
+                            log.info("OK transfer | %s | %s | %s | -> %s", txn.date, txn.amount, txn.description, transfer_description)
                             stats.imported += 1
                         except httpx.HTTPStatusError as e:
                             console.print(
@@ -197,8 +225,17 @@ def run_import(
 
                     # LLM categorization
                     result = categorizer.categorize(txn)
+
+                    display_description = txn.description
+                    if settings.import_.rewrite_description:
+                        display_description = finalize_description(
+                            result.description,
+                            result.merchant,
+                            txn.description,
+                            settings.import_.description_max_length,
+                        )
+
                     if result.category is None and result.budget is None and result.confidence == 0.0:
-                        raise #TODO Fix this, but LLM should be necessary.
                         console.print(
                             f"  [red]LLM[/] fallback (no valid response): "
                             f"{txn.date} | {txn.description[:50]}"
@@ -230,24 +267,35 @@ def run_import(
                     if effective_dry_run:
                         console.print(
                             f"  [cyan]DRY[/] {txn.date} | {txn.amount:>10} | "
-                            f"{txn.description[:40]} → cat={category_label} bud={budget_label} "
+                            f"{txn.description[:40]} → [cyan]{display_description}[/] | "
+                            f"cat={category_label} bud={budget_label} "
                             f"tags={tags_label} dest={expense_dest_label}"
                         )
-                        log.info("DRY | %s | %s | %s | cat=%s bud=%s tags=%s", txn.date, txn.amount, txn.description, result.category, result.budget, result.tags)
+                        log.info("DRY | %s | %s | %s | desc=%s | cat=%s bud=%s tags=%s", txn.date, txn.amount, txn.description, display_description, result.category, result.budget, result.tags)
                         stats.dry_run += 1
                         progress.advance(task)
                         continue
 
                     # Push to Firefly
                     try:
-                        push_transaction(firefly, txn, result.category, result.budget, tags=result.tags or None, expense_destination_name=expense_dest_name)
+                        push_transaction(
+                            firefly,
+                            txn,
+                            result.category,
+                            result.budget,
+                            tags=result.tags or None,
+                            expense_destination_name=expense_dest_name,
+                            description_override=display_description,
+                            keep_original_in_notes=settings.import_.keep_original_in_notes,
+                        )
                         fp_store.record(db_conn, txn.fingerprint, txn.source_account_id, txn.description)
                         console.print(
                             f"  [green]OK[/]  {txn.date} | {txn.amount:>10} | "
-                            f"{txn.description[:40]} → cat={category_label} bud={budget_label} "
+                            f"{txn.description[:40]} → [cyan]{display_description}[/] | "
+                            f"cat={category_label} bud={budget_label} "
                             f"tags={tags_label} dest={expense_dest_label}"
                         )
-                        log.info("OK | %s | %s | %s | cat=%s bud=%s tags=%s", txn.date, txn.amount, txn.description, result.category, result.budget, result.tags)
+                        log.info("OK | %s | %s | %s | desc=%s | cat=%s bud=%s tags=%s", txn.date, txn.amount, txn.description, display_description, result.category, result.budget, result.tags)
                         stats.imported += 1
                     except httpx.HTTPStatusError as e:
                         console.print(

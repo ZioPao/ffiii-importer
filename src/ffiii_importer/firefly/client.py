@@ -75,6 +75,18 @@ class FireflyClient:
         resp.raise_for_status()
         return resp.json()
 
+    def get_transaction(self, group_id: str) -> dict[str, Any]:
+        """Return a single transaction group by its ID."""
+        resp = self._client.get(f"/api/v1/transactions/{group_id}")
+        resp.raise_for_status()
+        return resp.json()["data"]
+
+    def update_transaction(self, group_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Replace an existing transaction group (used to rewrite descriptions)."""
+        resp = self._client.put(f"/api/v1/transactions/{group_id}", json=payload)
+        resp.raise_for_status()
+        return resp.json()
+
     def ping(self) -> bool:
         """Return True if Firefly is reachable and the token is valid."""
         try:

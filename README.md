@@ -41,6 +41,9 @@ ollama:
 import:
   dry_run: false
   skip_unknown_category: false  # if true, skip transactions the LLM can't categorize
+  rewrite_description: true     # let the LLM produce a clean, human-readable title
+  description_max_length: 80
+  keep_original_in_notes: true  # preserve the raw bank description in the notes
 ```
 
 ### `config/bank_mappings.yaml`
@@ -98,6 +101,13 @@ uv run ffiii-importer import-csv --bank my_bank --file statements.csv
 uv run ffiii-importer import-csv --bank my_bank -f jan.csv -f feb.csv --dry-run
 ```
 
+**Rewrite descriptions of existing transactions:**
+
+```bash
+uv run ffiii-importer refresh-descriptions \
+  --account 1 --start 2026-01-01 --end 2026-12-31 --dry-run
+```
+
 ## How it works
 
 1. CSV files are parsed using the bank's column mapping into normalized transactions
@@ -105,5 +115,15 @@ uv run ffiii-importer import-csv --bank my_bank -f jan.csv -f feb.csv --dry-run
 3. Your FireflyIII categories and budgets are fetched once at the start of the run
 4. Each transaction description is sent to Ollama with the full list of available categories and budgets; the model returns the best match as structured JSON
 5. The transaction is pushed to FireflyIII with the assigned category and budget; the fingerprint is recorded locally and stored as `external_id` on the transaction for server-side dedup as well
+
+### Transaction descriptions
+
+Raw bank strings such as `TPV Q8 300557 PULVERMUEHL 30.09` or `Pagamento E-Commerce PAYPAL *WOLT 30/10/2026 18.27 Op. 686717` are noisy. When `import.rewrite_description` is enabled (the default), the LLM also returns a clean `merchant` and a concise English `description`, e.g. `Q8 - fuel` or `Wolt - food delivery`.
+
+- If the LLM returns nothing usable, a deterministic fallback strips common bank noise (`TPV`, `PAYPAL *`, terminal numbers, dates, `Op. ...` codes).
+- The original bank string is preserved in the transaction notes when `keep_original_in_notes` is enabled.
+- Fingerprints are still computed from the original raw description, so duplicate detection is unaffected.
+- Transfers are labelled `Transfer to <account name>`.
+- Use `refresh-descriptions` to apply the same logic to transactions imported before this feature.
 
 Fingerprints are stored in `~/.ffiii-importer/fingerprints.db` by default (configurable).

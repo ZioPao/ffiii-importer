@@ -8,5 +8,7 @@ class LLMCategorizationResult(BaseModel):
     budget: str | None = None
     tags: list[str] = Field(default_factory=list)
     destination_account: str | None = None
+    merchant: str | None = None
+    description: str | None = None
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     reasoning: str | None = None
