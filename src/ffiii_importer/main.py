@@ -196,6 +196,46 @@ def reconcile_cmd(
     result.print_summary()
 
 
+@app.command("refresh-descriptions")
+def refresh_descriptions(
+    account: Annotated[str, typer.Option("--account", help="Firefly asset account ID")],
+    start: Annotated[str, typer.Option("--start", help="Start date YYYY-MM-DD")],
+    end: Annotated[str, typer.Option("--end", help="End date YYYY-MM-DD")],
+    config: Annotated[Path, typer.Option("--config", help="Path to settings.yaml")] = DEFAULT_SETTINGS,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Preview without updating Firefly")] = False,
+    all_transactions: Annotated[bool, typer.Option("--all", help="Also rewrite transactions not imported by this tool")] = False,
+) -> None:
+    """Rewrite descriptions of existing Firefly transactions using the local LLM."""
+    from datetime import date as date_type
+
+    from .backfill.runner import run_backfill
+
+    settings = load_settings(config)
+    _setup_logging(settings.fingerprint.db_path.parent / "import.log")
+
+    try:
+        start_date = date_type.fromisoformat(start)
+        end_date = date_type.fromisoformat(end)
+    except ValueError as exc:
+        raise typer.BadParameter(f"Invalid date: {exc}") from exc
+
+    if start_date > end_date:
+        raise typer.BadParameter("--start must be before or equal to --end")
+
+    stats = run_backfill(
+        settings,
+        account,
+        start_date,
+        end_date,
+        dry_run=dry_run,
+        include_all=all_transactions,
+    )
+    stats.print_summary()
+
+    if stats.failed > 0:
+        raise typer.Exit(1)
+
+
 @app.command("gui")
 def launch_gui(
     config: Annotated[Path, typer.Option("--config", help="Path to settings.yaml")] = DEFAULT_SETTINGS,

@@ -38,6 +38,9 @@ class FingerprintConfig(BaseModel):
 class ImportConfig(BaseModel):
     dry_run: bool = False
     skip_unknown_category: bool = False
+    rewrite_description: bool = True  # ask the LLM for a clean, human-readable title
+    description_max_length: int = 80
+    keep_original_in_notes: bool = True  # preserve the raw bank description in notes
 
 
 class AppSettings(BaseModel):
